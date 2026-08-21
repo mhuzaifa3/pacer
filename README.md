@@ -3,8 +3,8 @@
 An ONNX model server in C# that batches requests adaptively, sheds load rather
 than queueing it without bound, and reports what it is doing through Prometheus.
 
-The interesting problem in model serving is not running the model. It is
-deciding how long to wait for other requests before running it.
+The hard problem in model serving is deciding how long to wait for other
+requests before running the model.
 
 ## The batching tradeoff
 
@@ -25,36 +25,36 @@ Measured on the same model and machine, with a 5ms window:
 A single client is 229 times faster, and the tail at 64 clients drops from
 7.65ms to 0.87ms at p99.9.
 
-The fix is small. Instead of sleeping out the whole window, the scheduler waits
+The fix is small: instead of sleeping out the whole window, the scheduler waits
 in short slices and dispatches as soon as arrivals go quiet. `MaxWait` stays as
 the hard ceiling, and `QuietPeriod` (250us by default) is how long a partial
 batch waits for the next arrival before giving up on it.
 
-Mean batch size at 256 clients is 63.7 against the fixed window's 63.3, so none
-of the batching benefit is given away to get the latency back. Reproduce with
-`dotnet run --project bench/Pacer.Bench -c Release`.
+Mean batch size at 256 clients is 63.7 against the fixed window's 63.3, so the
+latency win costs none of the batching benefit. Reproduce with `dotnet run
+--project bench/Pacer.Bench -c Release`.
 
 ## Load shedding
 
 The admission queue is bounded. When it is full, `/predict` returns 503 rather
-than accepting work it cannot serve in time, because a request that will miss
-its deadline is better refused at admission than after the compute is spent.
+than accepting work it cannot serve in time, because refusing a request at
+admission costs less than refusing it after the compute is spent.
 
-The queue uses `BoundedChannelFullMode.Wait` deliberately. `DropWrite` reports
+The queue uses `BoundedChannelFullMode.Wait` by design. `DropWrite` reports
 success to the caller while discarding the item, which would leave a client
 awaiting a task that never completes.
 
 ## Correctness
 
 Batched inference must produce the same answer as running each row alone. That
-is the invariant the whole design rests on, and it is tested two ways: against a
-deterministic stand-in model where any cross-row contamination shows up as a
-wrong number, and against the real ONNX session.
+is the invariant the whole design rests on, and two tests cover it: one against
+a deterministic stand-in model where any cross-row contamination shows up as a
+wrong number, and one against the real ONNX session.
 
 For the shipped model the measured difference between batched and single-row
 inference is exactly zero. The test keeps a 1e-5 tolerance anyway, because
-batching changes the shape of the matrix multiply and identical results are
-not guaranteed in general.
+batching changes the shape of the matrix multiply and nothing guarantees
+identical results in general.
 
 ## Architecture
 
@@ -94,14 +94,14 @@ dotnet run --project bench/Pacer.Bench -c Release     # load sweep
 
 ## Limitations
 
-- Single model per process. Multi-model hosting is a routing problem, not a
-  batching one, and belongs in front of this.
+- Single model per process. Multi-model hosting is a routing problem and
+  belongs in front of this.
 - Runs on CPU only. The batching logic is unchanged on GPU but the numbers
   here would not transfer.
 - No request deadlines. The queue bounds how much work is accepted, but a
   request already admitted is not dropped when it becomes too late to matter.
 - Benchmarks drive the scheduler in process, so they exclude HTTP and JSON
-  overhead. That is deliberate, since the subject is the batching policy.
+  overhead. That is by design, since the subject is the batching policy.
 
 ## License
 
