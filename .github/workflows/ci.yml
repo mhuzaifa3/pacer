@@ -1,18 +1,37 @@
 name: CI
 
+# Runs on main, and on demand from ci-command.yml when a maintainer comments
+# "/ci" on a pull request. There is deliberately no `pull_request` trigger:
+# an unreviewed contribution must not be able to execute anything here.
+
 on:
   push:
     branches: [main]
-  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Ref to check out. Defaults to the triggering ref.
+        type: string
+        required: false
+
+permissions:
+  contents: read
 
 jobs:
   build-and-test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          # The checked-out tree may be an unmerged contribution, so the job
+          # must not carry a credential it could exfiltrate.
+          persist-credentials: false
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '9.0.x'

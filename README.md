@@ -53,8 +53,8 @@ wrong number, and against the real ONNX session.
 
 For the shipped model the measured difference between batched and single-row
 inference is exactly zero. The test keeps a 1e-5 tolerance anyway, because
-batching changes the GEMM shape and identical results are not guaranteed in
-general.
+batching changes the shape of the matrix multiply and identical results are
+not guaranteed in general.
 
 ## Architecture
 
@@ -96,13 +96,13 @@ dotnet run --project bench/Pacer.Bench -c Release     # load sweep
 
 - Single model per process. Multi-model hosting is a routing problem, not a
   batching one, and belongs in front of this.
-- CPU execution provider only. The batching logic is unchanged on GPU but the
-  numbers here would not transfer.
+- Runs on CPU only. The batching logic is unchanged on GPU but the numbers
+  here would not transfer.
 - No request deadlines. The queue bounds how much work is accepted, but a
   request already admitted is not dropped when it becomes too late to matter.
 - Benchmarks drive the scheduler in process, so they exclude HTTP and JSON
   overhead. That is deliberate, since the subject is the batching policy.
 
-## Licence
+## License
 
 MIT
