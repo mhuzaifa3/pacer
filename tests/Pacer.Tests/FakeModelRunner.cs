@@ -2,11 +2,7 @@ using Pacer.Core;
 
 namespace Pacer.Tests;
 
-/// <summary>
-/// Deterministic stand-in for a model: each output row depends only on its own
-/// input row, so any cross-row contamination in the scheduler shows up as a
-/// wrong answer rather than a silent reordering.
-/// </summary>
+// Each output row depends only on its own input row, so contamination is visible.
 public sealed class FakeModelRunner : IModelRunner
 {
     private readonly List<int> _batchSizes = [];
@@ -30,20 +26,25 @@ public sealed class FakeModelRunner : IModelRunner
         get { lock (_batchSizes) return _batchSizes.ToArray(); }
     }
 
-    public float[] Run(ReadOnlySpan<float> batchedInput, int batchSize)
+    public int RowsSeen
+    {
+        get { lock (_batchSizes) return _batchSizes.Sum(); }
+    }
+
+    public void Run(ReadOnlyMemory<float> batchedInput, int batchSize, Memory<float> output)
     {
         lock (_batchSizes) _batchSizes.Add(batchSize);
         if (_latency > TimeSpan.Zero) Thread.Sleep(_latency);
 
-        var output = new float[batchSize * OutputWidth];
+        var input = batchedInput.Span;
+        var results = output.Span;
         for (var row = 0; row < batchSize; row++)
         {
             var sum = 0f;
             for (var col = 0; col < InputWidth; col++)
-                sum += batchedInput[row * InputWidth + col];
+                sum += input[row * InputWidth + col];
             for (var col = 0; col < OutputWidth; col++)
-                output[row * OutputWidth + col] = sum * (col + 1);
+                results[row * OutputWidth + col] = sum * (col + 1);
         }
-        return output;
     }
 }

@@ -1,29 +1,33 @@
+using System.Runtime.InteropServices;
 using Microsoft.ML.OnnxRuntime;
-using Microsoft.ML.OnnxRuntime.Tensors;
 
 namespace Pacer.Core;
 
-/// <summary>
-/// Wraps an ONNX model whose first dimension is a dynamic batch axis.
-/// Not thread safe by design: only the scheduler's single dispatch loop calls it.
-/// </summary>
 public sealed class OnnxModelRunner : IModelRunner, IDisposable
 {
     private readonly InferenceSession _session;
-    private readonly string _inputName;
-    private readonly string _outputName;
+    private readonly RunOptions _runOptions = new();
+    private readonly string[] _inputNames;
+    private readonly string[] _outputNames;
+
+    // Reused per call: the session is single threaded and ORT copies the shape.
+    private readonly long[] _inputShape = [0, 0];
+    private readonly long[] _outputShape = [0, 0];
 
     public OnnxModelRunner(string modelPath, int maxBatchSize = 128)
     {
         _session = new InferenceSession(modelPath);
         var input = _session.InputMetadata.First();
         var output = _session.OutputMetadata.First();
-        _inputName = input.Key;
-        _outputName = output.Key;
+        _inputNames = [input.Key];
+        _outputNames = [output.Key];
 
         InputWidth = DimensionsAfterBatch(input.Value.Dimensions);
         OutputWidth = DimensionsAfterBatch(output.Value.Dimensions);
         MaxBatchSize = maxBatchSize;
+
+        _inputShape[1] = InputWidth;
+        _outputShape[1] = OutputWidth;
     }
 
     public int InputWidth { get; }
@@ -38,13 +42,25 @@ public sealed class OnnxModelRunner : IModelRunner, IDisposable
         return width;
     }
 
-    public float[] Run(ReadOnlySpan<float> batchedInput, int batchSize)
+    public void Run(ReadOnlyMemory<float> batchedInput, int batchSize, Memory<float> output)
     {
-        var tensor = new DenseTensor<float>(batchedInput.ToArray(), [batchSize, InputWidth]);
-        using var results =
-            _session.Run([NamedOnnxValue.CreateFromTensor(_inputName, tensor)]);
-        return results.First(r => r.Name == _outputName).AsEnumerable<float>().ToArray();
+        _inputShape[0] = batchSize;
+        _outputShape[0] = batchSize;
+
+        // ORT only reads this, but CreateTensorValueFromMemory has no read-only overload.
+        var readable = MemoryMarshal.AsMemory(batchedInput[..(batchSize * InputWidth)]);
+
+        using var inputValue = OrtValue.CreateTensorValueFromMemory(
+            OrtMemoryInfo.DefaultInstance, readable, _inputShape);
+        using var outputValue = OrtValue.CreateTensorValueFromMemory(
+            OrtMemoryInfo.DefaultInstance, output[..(batchSize * OutputWidth)], _outputShape);
+
+        _session.Run(_runOptions, _inputNames, [inputValue], _outputNames, [outputValue]);
     }
 
-    public void Dispose() => _session.Dispose();
+    public void Dispose()
+    {
+        _runOptions.Dispose();
+        _session.Dispose();
+    }
 }

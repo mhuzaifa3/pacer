@@ -11,8 +11,7 @@ if (modelPath is null)
     return 1;
 }
 
-// A relative path is searched upward from the content root, so `dotnet run
-// --project` works regardless of the directory it was launched from.
+// Searched upward from the content root so dotnet run works from any directory.
 static string? ResolveModel(string path)
 {
     if (Path.IsPathRooted(path)) return File.Exists(path) ? path : null;
@@ -34,6 +33,10 @@ var options = new BatchSchedulerOptions
     QuietPeriod = TimeSpan.FromMicroseconds(
         builder.Configuration.GetValue("Scheduler:QuietPeriodMicroseconds", 250.0)),
     QueueCapacity = builder.Configuration.GetValue("Scheduler:QueueCapacity", 1024),
+    MaxQueueWait = TimeSpan.FromMilliseconds(
+        builder.Configuration.GetValue("Scheduler:MaxQueueWaitMs", 50.0)),
+    RequestDeadline = TimeSpan.FromMilliseconds(
+        builder.Configuration.GetValue("Scheduler:RequestDeadlineMs", 250.0)),
 };
 
 builder.Services.AddSingleton<IModelRunner>(_ => new OnnxModelRunner(modelPath));
@@ -59,6 +62,8 @@ app.MapGet("/healthz", () => Results.Ok(new
     maxWaitMs = options.MaxWait.TotalMilliseconds,
     quietPeriodMicroseconds = options.QuietPeriod.TotalMicroseconds,
     queueCapacity = options.QueueCapacity,
+    maxQueueWaitMs = options.MaxQueueWait.TotalMilliseconds,
+    requestDeadlineMs = options.RequestDeadline.TotalMilliseconds,
 }));
 
 app.MapPost("/predict", async (PredictRequest request, CancellationToken token) =>
@@ -66,19 +71,26 @@ app.MapPost("/predict", async (PredictRequest request, CancellationToken token) 
     if (request.Input is null || request.Input.Length != runner.InputWidth)
         return Results.BadRequest(new { error = $"expected {runner.InputWidth} features" });
 
-    if (!scheduler.TryEnqueue(request.Input, out var completion))
-        return Results.Json(new { error = "queue full" }, statusCode: 503);
+    if (!scheduler.TryEnqueue(request.Input, token, out var completion))
+        return Results.Json(new { error = Shed(completion) }, statusCode: 503);
 
     try
     {
         var output = await completion.WaitAsync(token);
         return Results.Ok(new PredictResponse(output));
     }
+    catch (DeadlineExceededException late)
+    {
+        return Results.Json(new { error = late.Message }, statusCode: 504);
+    }
     catch (OperationCanceledException)
     {
         return Results.StatusCode(499);
     }
 });
+
+static string Shed(Task<float[]> completion) =>
+    completion.Exception?.InnerException?.Message ?? "overloaded";
 
 app.MapPrometheusScrapingEndpoint();
 
