@@ -1,9 +1,7 @@
 using System.Diagnostics;
 using Pacer.Core;
 
-// Drives the scheduler in process, so the numbers isolate the batching
-// tradeoff rather than measuring HTTP and JSON overhead.
-
+// Drives the scheduler in process, so the numbers exclude HTTP and JSON overhead.
 var modelPath = ResolveModel("models/mlp.onnx")
                 ?? throw new FileNotFoundException("run scripts/make_model.py first");
 
@@ -18,7 +16,8 @@ const int RequestsPerClient = 400;
 ];
 
 Console.WriteLine($"pacer load sweep, MaxWait={MaxWaitMs}ms, {RequestsPerClient} requests per client\n");
-Console.WriteLine($"{"mode",14} {"clients",8} {"throughput",12} {"p50",9} {"p99",10} {"p99.9",10} {"batch",7}");
+Console.WriteLine($"{"mode",14} {"clients",8} {"throughput",12} {"p50",9} {"p99",10} {"p99.9",10} " +
+                  $"{"batch",7} {"alloc/req",10} {"gen0",6}");
 
 foreach (var (label, quiet) in modes)
 {
@@ -27,7 +26,7 @@ foreach (var (label, quiet) in modes)
         var result = await RunAsync(modelPath, MaxWaitMs, quiet, clients, RequestsPerClient);
         Console.WriteLine($"{label,14} {clients,8} {result.Throughput,10:N0}/s " +
                           $"{result.P50,7:0.00}ms {result.P99,8:0.00}ms {result.P999,8:0.00}ms " +
-                          $"{result.MeanBatch,7:0.0}");
+                          $"{result.MeanBatch,7:0.0} {result.BytesPerRequest,8:0.0} B {result.Gen0,6}");
     }
     Console.WriteLine();
 }
@@ -50,7 +49,6 @@ static async Task<Result> RunAsync(string modelPath, double waitMs, TimeSpan qui
     var payload = Enumerable.Range(0, runner.InputWidth)
         .Select(_ => (float)(rng.NextDouble() * 2 - 1)).ToArray();
 
-    // Warm up the session and JIT before timing.
     for (var i = 0; i < 200; i++)
     {
         scheduler.TryEnqueue(payload, out var warm);
@@ -59,6 +57,10 @@ static async Task<Result> RunAsync(string modelPath, double waitMs, TimeSpan qui
     runner.Reset();
 
     var latencies = new double[clients * perClient];
+
+    // Process wide, so this covers the client loop too, not just the serving path.
+    var gen0Before = GC.CollectionCount(0);
+    var allocatedBefore = GC.GetTotalAllocatedBytes(precise: true);
     var started = Stopwatch.GetTimestamp();
 
     await Task.WhenAll(Enumerable.Range(0, clients).Select(client => Task.Run(async () =>
@@ -74,13 +76,18 @@ static async Task<Result> RunAsync(string modelPath, double waitMs, TimeSpan qui
     })));
 
     var seconds = Stopwatch.GetElapsedTime(started).TotalSeconds;
+    var allocated = GC.GetTotalAllocatedBytes(precise: true) - allocatedBefore;
+    var gen0 = GC.CollectionCount(0) - gen0Before;
+
     Array.Sort(latencies);
     return new Result(
         latencies.Length / seconds,
         Percentile(latencies, 0.50),
         Percentile(latencies, 0.99),
         Percentile(latencies, 0.999),
-        runner.MeanBatchSize);
+        runner.MeanBatchSize,
+        (double)allocated / latencies.Length,
+        gen0);
 }
 
 static double Percentile(double[] sorted, double q) =>
@@ -99,7 +106,8 @@ static string? ResolveModel(string relative)
 }
 
 internal readonly record struct Result(
-    double Throughput, double P50, double P99, double P999, double MeanBatch);
+    double Throughput, double P50, double P99, double P999, double MeanBatch,
+    double BytesPerRequest, int Gen0);
 
 internal sealed class BatchSizeRecordingRunner(IModelRunner inner) : IModelRunner
 {
@@ -121,10 +129,10 @@ internal sealed class BatchSizeRecordingRunner(IModelRunner inner) : IModelRunne
         Interlocked.Exchange(ref _rows, 0);
     }
 
-    public float[] Run(ReadOnlySpan<float> batchedInput, int batchSize)
+    public void Run(ReadOnlyMemory<float> batchedInput, int batchSize, Memory<float> output)
     {
         Interlocked.Increment(ref _batches);
         Interlocked.Add(ref _rows, batchSize);
-        return inner.Run(batchedInput, batchSize);
+        inner.Run(batchedInput, batchSize, output);
     }
 }

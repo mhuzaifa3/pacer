@@ -202,12 +202,39 @@ public sealed class BatchSchedulerTests
             await Assert.ThrowsAsync<InvalidOperationException>(() => task);
     }
 
+    [Fact]
+    public async Task PooledBuffersDoNotLeakBetweenBatches()
+    {
+        var runner = new FakeModelRunner();
+        await using var scheduler = Build(runner, new BatchSchedulerOptions
+        {
+            MaxBatchSize = 32,
+            MaxWait = TimeSpan.FromMilliseconds(2),
+        }, out _);
+
+        foreach (var size in (int[])[32, 1, 17, 4, 29, 2, 32])
+        {
+            var pending = Enumerable.Range(1, size).Select(i =>
+            {
+                Assert.True(scheduler.TryEnqueue([i, i, i, i], out var completion));
+                return (i, completion);
+            }).ToArray();
+
+            foreach (var (i, completion) in pending)
+            {
+                var output = await completion.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(i * 4f, output[0]);
+                Assert.Equal(i * 8f, output[1]);
+            }
+        }
+    }
+
     private sealed class ThrowingRunner : IModelRunner
     {
         public int InputWidth => 4;
         public int OutputWidth => 2;
         public int MaxBatchSize => 32;
-        public float[] Run(ReadOnlySpan<float> batchedInput, int batchSize) =>
+        public void Run(ReadOnlyMemory<float> batchedInput, int batchSize, Memory<float> output) =>
             throw new InvalidOperationException("model blew up");
     }
 }
